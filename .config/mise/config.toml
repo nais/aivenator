@@ -4,13 +4,7 @@ AIVENATOR_IMAGE = "europe-north1-docker.pkg.dev/nais-io/nais/images/aivenator:la
 AIVENATOR_TTL_IMAGE = "ttl.sh/aivenator:1h"
 
 [tools]
-setup-envtest = """
-{%- set tool = '"\\\\ssigs.k8s.io/controller-runtime\\\\s"' -%}
-{%- set version_fmt = '"%d.%d"' -%}
-{%- set command = "grep " ~ tool ~ " " ~ config_root ~ "/go.mod | awk -F. '{printf " ~ version_fmt ~ ", $3, $4}'" -%}
-
-{{- exec(command=command) -}}
-"""
+setup-envtest = "0.25"
 go = """
 {%- set command = 'grep "^go [0-9]*\\\\.[0-9]*" ' ~ config_root ~ "/go.mod | awk '{print $2}'" -%}
 
