@@ -143,7 +143,16 @@ The official operator is CRD-driven (`aiven.io/v1alpha1`), not
 
 In the target, pgrator owns the translation from binding CRD to aiven-operator
 CRs, so the gaps below are mostly pgrator's responsibility (shaping the child CRs
-and the resulting `Secret`), with one naiserator-side piece for env vars:
+and the resulting `Secret`), with one naiserator-side piece for env vars.
+
+The three services differ in two ways that shape the reconciler design — how
+their ACLs are expressed, and whether they need the Postgres-style extra secret:
+
+| Service    | ACL model in aiven-operator                                             | Isolation per binding                                            | Extra "name-carrier" secret?                           |
+|------------|-------------------------------------------------------------------------|-----------------------------------------------------------------|--------------------------------------------------------|
+| Valkey     | **Inline** on `ServiceUser.spec.accessControl` — one per user           | **Fully isolated**: each binding owns its ACL                   | **No** — secret name is consumer-chosen, deterministic |
+| OpenSearch | **One shared `OpenSearchACLConfig` per service** (all users as entries) | **Shared object**: every binding read-modify-writes the same CR | **No** — same as Valkey                                |
+| Kafka      | External `KafkaACL` (wildcard, kafkarator-owned)                        | Not per-binding at all                                          | **No**, but deterministic-username coupling (Phase 2)  |
 
 1. **PKCS12 credstores (pgrator).** aivenator builds `client.keystore.p12` /
    `client.truststore.jks` for Kafka; the operator only emits raw certs. The
@@ -172,6 +181,23 @@ and the resulting `Secret`), with one naiserator-side piece for env vars:
    `ValkeyBinding` / `OpenSearchBinding` / `KafkaBinding` per workload (name
    `<instance>-<app>`, chosen `SecretName`) instead of `AivenApplication`, and
    deletes them when access is dropped — exactly as it does `PostgresBinding`.
+7. **OpenSearch shared ACL is a contention point (pgrator, Phase 1).** Unlike
+   Valkey (inline per-user ACL) and Postgres (per-role grants), OpenSearch has a
+   *single* `OpenSearchACLConfig` per service that every `OpenSearchBinding`
+   mutates. aivenator does a read-modify-write against one object today
+   (`updateACL`/`Cleanup`); with the operator, concurrent `OpenSearchBinding`
+   reconciles would race on one CR. The reconciler must therefore either
+   (a) have a single owner aggregate all bindings into one `OpenSearchACLConfig`,
+   or (b) serialize/merge updates with conflict retries. **Which design to use is
+   left open as a Phase 1 design task.** Valkey has no such concern — each
+   `ServiceUser` carries its own ACL.
+8. **No extra maintained secret for Valkey/OpenSearch (simplification vs. Postgres).**
+   Postgres needs a separately maintained secret to carry a non-deterministic
+   name back to the consumer. Valkey/OpenSearch do **not**: the app picks
+   `SecretName` in the spec and the service-user name is derived deterministically,
+   so naiserator can mount the operator-written Secret directly. When mirroring
+   the Postgres model, **drop the extra name-carrier secret** for these two
+   services rather than copying it.
 
 ## Decision
 
@@ -185,11 +211,14 @@ wildcard ACLs depend on), do this in **two phases**.
 - **Two new binding CRDs** in `nais.io/v1`: `ValkeyBinding` and
   `OpenSearchBinding`, each a per-workload access request modelled on
   `PostgresBinding` (`Consumer.Workload`, access/credentials, `SecretName`).
-- **pgrator reconcilers** turn them into aiven-operator `ServiceUser` CRs —
-  Valkey ACLs inline on `ServiceUser.spec.accessControl`, OpenSearch ACLs via
-  `OpenSearchACLConfig` — and shape the resulting `Secret` to the keys apps
-  expect. Reuses the instance CRDs (`nais.io/v1 Valkey`, `OpenSearch`) that
-  already exist in pgrator.
+- **pgrator reconcilers** turn them into aiven-operator `ServiceUser` CRs.
+  **Valkey ACLs are inline** on `ServiceUser.spec.accessControl` (one per
+  binding, fully isolated). **OpenSearch ACLs go through a single shared
+  `OpenSearchACLConfig` per service**, so the reconciler must aggregate/merge
+  all `OpenSearchBinding`s into that one CR to avoid concurrent-write races
+  (gap 7, design left open). No extra name-carrier secret is needed for either
+  service (gap 8); the app-chosen `SecretName` is mounted directly. Reuses the
+  instance CRDs (`nais.io/v1 Valkey`, `OpenSearch`) that already exist in pgrator.
 - **naiserator** creates/deletes the two bindings per workload (name
   `<instance>-<app>`), injects the matching env vars, and **stops populating
   `spec.valkey`/`spec.openSearch` on `AivenApplication`**. The legacy `REDIS_*`
@@ -200,7 +229,8 @@ wildcard ACLs depend on), do this in **two phases**.
   managing Valkey/OpenSearch secrets while continuing to manage Kafka ones, so it
   does not garbage-collect the new pgrator-owned secrets.
 - Gaps in scope: secret-key/env-var shaping, password/rotation, secret lifecycle
-  (janitor/finalizer → binding-owned), `protected`/`expiresAt`. **Not in scope:**
+  (janitor/finalizer → binding-owned), `protected`/`expiresAt`, and the
+  OpenSearch shared-ACL design (gap 7). **Not in scope:**
   PKCS12 credstores and the deterministic-username coupling (both Kafka-only).
 
 ### Phase 2 — Kafka
@@ -218,6 +248,11 @@ wildcard ACLs depend on), do this in **two phases**.
 - During Phase 1, two systems provision Aiven users simultaneously (pgrator for
   Valkey/OpenSearch, aivenator for Kafka). The janitor-coexistence task is
   essential to avoid cross-deletion of secrets.
+- Valkey and OpenSearch, though moving together in Phase 1, are not symmetric:
+  Valkey bindings are fully isolated (inline per-user ACL), while OpenSearch
+  bindings share one `OpenSearchACLConfig` per service. That shared ACL is the
+  one place in Phase 1 where bindings aren't independent, so its owner/merge
+  strategy and deletion ordering need explicit care (gap 7).
 - Adopting the official operator removes in-house maintenance of the Aiven API
   integration in aivenator, at the cost of reproducing credstore generation and
   secret-key shaping inside pgrator's binding reconcilers (credstores in Phase 2).
