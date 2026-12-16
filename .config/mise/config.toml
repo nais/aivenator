@@ -5,8 +5,4 @@ AIVENATOR_TTL_IMAGE = "ttl.sh/aivenator:1h"
 
 [tools]
 setup-envtest = "0.25"
-go = """
-{%- set command = 'grep "^go [0-9]*\\\\.[0-9]*" ' ~ config_root ~ "/go.mod | awk '{print $2}'" -%}
-
-{{- exec(command=command) -}}
-"""
+go = "1.27"
