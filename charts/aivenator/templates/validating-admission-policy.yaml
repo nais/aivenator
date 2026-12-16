@@ -1,0 +1,41 @@
+{{- if .Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1" }}
+{{- $valid := splitList " " (.Values.aiven.projects | default "") | compact }}
+{{- $tenant := ((.Values.fasit | default dict).tenant | default dict).name | default "nav" }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: validate-aivenator
+  labels:
+    {{- include "aivenator.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups:   ["aiven.nais.io"]
+        apiVersions: ["v1"]
+        operations:  ["CREATE", "UPDATE"]
+        resources:   ["aivenapplications"]
+      - apiGroups:   ["nais.io"]
+        apiVersions: ["v1alpha1"]
+        operations:  ["CREATE", "UPDATE"]
+        resources:   ["applications"]
+  validations:
+    # The legacy precondition (kafka.pool set) folds into the expression: absent stays valid.
+    - messageExpression: >-
+        'Kafka pool ' + object.spec.?kafka.?pool.orValue('') + ' is not supported in this cluster.
+        Allowed values: [{{ $valid | join ", " }}]\n\nSee documentation: https://docs.{{ $tenant }}.cloud.nais.io/persistence/kafka/manage_topics/#creating-topics-and-defining-access'
+      expression: >-
+        object.spec.?kafka.?pool.orValue('') == '' ||
+        object.spec.kafka.pool in ['{{ $valid | join "', '" }}']
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: validate-aivenator
+  labels:
+    {{- include "aivenator.labels" . | nindent 4 }}
+spec:
+  policyName: validate-aivenator
+  validationActions: [Deny]
+{{- end }}
